@@ -1,0 +1,92 @@
+// Nintendo 3DS process entry.
+//
+// Layout on the SD card (GBARECOMP_3DS_DATA_DIR, default sdmc:/3ds/<target>/):
+//   rom.gba        original cartridge (required; verified by SHA-1 as on PC)
+//   gba_bios.bin   original BIOS (only for titles that need firmware services)
+//   save.sav       cartridge save, created by the runtime
+// The game's config is bundled in the app's romfs as romfs:/game.toml.
+//
+// Diagnostics print to the bottom screen; the game draws on the top screen.
+#include "platform_3ds.h"
+
+#include <3ds.h>
+
+#include <cstdio>
+#include <string>
+#include <sys/stat.h>
+#include <vector>
+
+#ifndef GBARECOMP_3DS_DATA_DIR
+#define GBARECOMP_3DS_DATA_DIR "sdmc:/3ds/gbarecomp/"
+#endif
+
+// Recompiled code recurses through dispatch and the runtime keeps large
+// frames; desktop builds reserve 16 MiB. 4 MiB fits Old 3DS app memory.
+extern "C" { u32 __stacksize__ = 4 * 1024 * 1024; }
+
+namespace gbarecomp {
+namespace {
+bool exists(const std::string& path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0;
+}
+
+void wait_for_exit(const char* message) {
+    std::printf("\n%s\nPress START to exit.\n", message);
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START) break;
+        gspWaitForVBlank();
+    }
+}
+}  // namespace
+
+int n3ds_main(int (*game_main)(int, char**), int, char** argv) {
+    gfxInitDefault();
+    consoleInit(GFX_BOTTOM, nullptr);
+    romfsInit();
+    // New 3DS: 804 MHz clock and L2 cache. No effect on an Old 3DS.
+    osSetSpeedupEnable(true);
+
+    const std::string dir = GBARECOMP_3DS_DATA_DIR;
+    mkdir(dir.c_str(), 0777);
+    std::printf("gbarecomp 3DS\ndata: %s\n", dir.c_str());
+
+    const std::string rom = dir + "rom.gba";
+    if (!exists(rom)) {
+        std::printf("\nMissing %s\n", rom.c_str());
+        wait_for_exit("Copy your cartridge dump there as rom.gba.");
+        romfsExit();
+        gfxExit();
+        return 1;
+    }
+
+    std::vector<std::string> args = {
+        argv && argv[0] ? argv[0] : "gbarecomp.3dsx",
+        "--config", "romfs:/game.toml",
+        "--rom", rom,
+        "--save-path", dir + "save.sav",
+        "--state-dir", dir + "states",
+        "--window",
+    };
+    const std::string bios = dir + "gba_bios.bin";
+    if (exists(bios)) {
+        args.push_back("--bios");
+        args.push_back(bios);
+    }
+    std::vector<char*> av;
+    for (auto& a : args) av.push_back(a.data());
+    av.push_back(nullptr);
+
+    const int result = game_main(static_cast<int>(args.size()), av.data());
+    if (result != 0) {
+        char line[64];
+        std::snprintf(line, sizeof line, "The game exited with code %d.", result);
+        wait_for_exit(line);
+    }
+    romfsExit();
+    gfxExit();
+    return result;
+}
+
+}  // namespace gbarecomp

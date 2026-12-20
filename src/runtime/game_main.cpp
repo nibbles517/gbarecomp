@@ -93,6 +93,9 @@ int game_main(int argc, char** argv) {
 extern "C" int SDL_main(int argc, char** argv) {
     return gbarecomp::mobile_run_with_stack(game_main, argc, argv);
 }
+#elif defined(__3DS__)
+#include "platform_3ds.h"
+int main(int argc, char** argv) { return gbarecomp::n3ds_main(game_main, argc, argv); }
 #else
 int main(int argc, char** argv) { return game_main(argc, argv); }
 #endif

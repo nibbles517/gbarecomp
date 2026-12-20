@@ -13,7 +13,34 @@ set(GBARECOMP_RECOMPILER "" CACHE FILEPATH "Runnable host gba_recompile; bootstr
 set(GBARECOMP_BUILD_JOBS 2 CACHE STRING "Maximum build parallelism")
 set(GBARECOMP_HOST_BUILD_DIR "${CMAKE_BINARY_DIR}/host-tools" CACHE PATH "Reusable native tool build")
 set(GBARECOMP_ENABLE_MODS ON CACHE BOOL "Shared game launcher includes Mods" FORCE)
-include("${RECOMP_UI_ROOT}/recomp_ui.cmake")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Nintendo3DS")
+    include("${RECOMP_UI_ROOT}/recomp_ui.cmake")
+endif()
+
+# Nintendo 3DS: no SDL launcher. The entry point builds the command line from
+# the SD card, the config ships in romfs, and the ELF is wrapped as a .3dsx.
+function(gbarecomp_finish_3ds_game target config)
+    target_sources(${target} PRIVATE
+        "${GBARECOMP_ROOT}/platform/3ds/runtime/platform_3ds.cpp"
+        "${GBARECOMP_ROOT}/platform/3ds/runtime/launcher_stub.cpp")
+    target_include_directories(${target} PRIVATE "${GBARECOMP_ROOT}/platform/3ds/runtime")
+    target_link_libraries(${target} PRIVATE ctru m)
+    if(GBARECOMP_3DS_DATA_DIR)
+        target_compile_definitions(${target} PRIVATE GBARECOMP_3DS_DATA_DIR="${GBARECOMP_3DS_DATA_DIR}")
+    else()
+        target_compile_definitions(${target} PRIVATE GBARECOMP_3DS_DATA_DIR="sdmc:/3ds/${target}/")
+    endif()
+    set(_romfs "${CMAKE_CURRENT_BINARY_DIR}/${target}_romfs")
+    file(MAKE_DIRECTORY "${_romfs}")
+    configure_file("${config}" "${_romfs}/game.toml" COPYONLY)
+    if(NOT GBARECOMP_3DS_TITLE)
+        set(GBARECOMP_3DS_TITLE "${target}")
+    endif()
+    ctr_generate_smdh("${CMAKE_CURRENT_BINARY_DIR}/${target}.smdh"
+        NAME "${GBARECOMP_3DS_TITLE}" DESCRIPTION "GBA static recompilation"
+        AUTHOR "gbarecomp 3DS")
+    ctr_create_3dsx(${target} SMDH "${CMAKE_CURRENT_BINARY_DIR}/${target}.smdh" ROMFS "${_romfs}")
+endfunction()
 
 function(gbarecomp_add_game target)
     cmake_parse_arguments(GAME "NETPLAY" "CONFIG;RUNTIME_CONFIG;BOXART;STACK;SYMBOLS;DATA_SYMBOLS;MAX_FUNCTIONS;DEBUG_PORT;WINDOW_TITLE;GENERATOR_SCRIPT"
@@ -148,6 +175,10 @@ function(gbarecomp_add_game target)
     endif()
     gbarecomp_target_runtime(${target})
     gbarecomp_stage_mingw_runtime(${target})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Nintendo3DS")
+        gbarecomp_finish_3ds_game(${target} "${_config}")
+        return()
+    endif()
     add_library(${target}_launcher STATIC "${GBARECOMP_ROOT}/src/runtime/game_launcher_boot.cpp")
     target_include_directories(${target}_launcher PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/gba")
     target_compile_definitions(${target}_launcher PRIVATE GBARECOMP_ENABLE_MODS=1)
