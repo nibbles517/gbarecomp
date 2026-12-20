@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #ifndef GBARECOMP_3DS_DATA_DIR
@@ -34,6 +35,36 @@ u32 __ctru_linear_heap_size = 2 * 1024 * 1024;
 
 namespace gbarecomp {
 namespace {
+// libstdc++'s std::filesystem follows POSIX: only a leading '/' is absolute,
+// so "sdmc:/x" and "romfs:/x" look relative and absolute() prefixes the cwd.
+// After chdir("sdmc:/"), plain "/x" paths address the SD card; the runtime
+// only ever sees those.
+std::string sd_path(const std::string& path) {
+    const std::string prefix = "sdmc:";
+    return path.compare(0, prefix.size(), prefix) == 0 ? path.substr(prefix.size()) : path;
+}
+
+// Copy romfs:/game.toml to the data folder when missing or different, so
+// the runtime loads a plain SD path (and the player can inspect it).
+bool stage_config(const std::string& sd_target) {
+    FILE* in = std::fopen("romfs:/game.toml", "rb");
+    if (!in) return false;
+    std::string bundled;
+    char buf[4096];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, in)) > 0;) bundled.append(buf, n);
+    std::fclose(in);
+    std::string current;
+    if (FILE* cur = std::fopen(sd_target.c_str(), "rb")) {
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, cur)) > 0;) current.append(buf, n);
+        std::fclose(cur);
+    }
+    if (current == bundled) return true;
+    FILE* out = std::fopen(sd_target.c_str(), "wb");
+    if (!out) return false;
+    const bool ok = std::fwrite(bundled.data(), 1, bundled.size(), out) == bundled.size();
+    return std::fclose(out) == 0 && ok;
+}
+
 bool exists(const std::string& path) {
     struct stat st{};
     return stat(path.c_str(), &st) == 0;
@@ -59,7 +90,8 @@ int n3ds_main(int (*game_main)(int, char**), int, char** argv) {
     // Diagnostic replay recording costs memory, CPU and SD writes.
     setenv("GBARECOMP_DIAGNOSTICS", "0", 1);
 
-    const std::string dir = GBARECOMP_3DS_DATA_DIR;
+    chdir("sdmc:/");
+    const std::string dir = sd_path(GBARECOMP_3DS_DATA_DIR);
     mkdir(dir.c_str(), 0777);
     s64 app_mem = 0;
     svcGetSystemInfo(&app_mem, 0, 1);  // APPLICATION region size
@@ -76,9 +108,18 @@ int n3ds_main(int (*game_main)(int, char**), int, char** argv) {
         return 1;
     }
 
+    const std::string config = dir + "game.toml";
+    if (!stage_config(config)) {
+        std::printf("\nCannot write %s\n", config.c_str());
+        wait_for_exit("Check that the SD card is not write-protected.");
+        romfsExit();
+        gfxExit();
+        return 1;
+    }
+
     std::vector<std::string> args = {
-        argv && argv[0] ? argv[0] : "gbarecomp.3dsx",
-        "--config", "romfs:/game.toml",
+        sd_path(argv && argv[0] ? argv[0] : "/3ds/gbarecomp.3dsx"),
+        "--config", config,
         "--rom", rom,
         "--save-path", dir + "save.sav",
         "--state-dir", dir + "states",
