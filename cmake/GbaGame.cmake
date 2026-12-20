@@ -6,6 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 get_filename_component(GBARECOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(RECOMP_UI_ROOT "${CMAKE_SOURCE_DIR}/recomp-ui" CACHE PATH "Shared launcher checkout")
 set(GBARECOMP_RUNTIME_UI_ROOT "${RECOMP_UI_ROOT}" CACHE PATH "Runtime launcher checkout")
+if(CMAKE_SYSTEM_NAME STREQUAL "Nintendo3DS")
+    # The runtime menu is an SDL_Renderer2/ImGui overlay; the 3DS has neither.
+    set(GBARECOMP_RUNTIME_UI_ROOT "" CACHE PATH "Runtime launcher checkout" FORCE)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/GbaBuildProfile.cmake")
 set(GBARECOMP_ROM "" CACHE FILEPATH "Original cartridge image, read-only input")
 set(GBARECOMP_BIOS "" CACHE FILEPATH "Optional original BIOS; required for LLE/online")
@@ -19,7 +23,12 @@ endif()
 
 # Nintendo 3DS: no SDL launcher. The entry point builds the command line from
 # the SD card, the config ships in romfs, and the ELF is wrapped as a .3dsx.
-function(gbarecomp_finish_3ds_game target config)
+function(gbarecomp_finish_3ds_game target config generated_sources)
+    # Generated guest code dominates the binary: optimize it for size so a
+    # title fits 3DS app memory. The runtime keeps the profile's -O3.
+    set(GBARECOMP_3DS_GUEST_OPT "-Os" CACHE STRING "Optimization flag for generated guest code on 3DS")
+    set_source_files_properties(${generated_sources} PROPERTIES
+        COMPILE_OPTIONS "${GBARECOMP_3DS_GUEST_OPT}")
     target_sources(${target} PRIVATE
         "${GBARECOMP_ROOT}/platform/3ds/runtime/platform_3ds.cpp"
         "${GBARECOMP_ROOT}/platform/3ds/runtime/launcher_stub.cpp")
@@ -176,7 +185,7 @@ function(gbarecomp_add_game target)
     gbarecomp_target_runtime(${target})
     gbarecomp_stage_mingw_runtime(${target})
     if(CMAKE_SYSTEM_NAME STREQUAL "Nintendo3DS")
-        gbarecomp_finish_3ds_game(${target} "${_config}")
+        gbarecomp_finish_3ds_game(${target} "${_config}" "${_sources}")
         return()
     endif()
     add_library(${target}_launcher STATIC "${GBARECOMP_ROOT}/src/runtime/game_launcher_boot.cpp")

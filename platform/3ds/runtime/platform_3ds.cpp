@@ -12,6 +12,7 @@
 #include <3ds.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -22,7 +23,14 @@
 
 // Recompiled code recurses through dispatch and the runtime keeps large
 // frames; desktop builds reserve 16 MiB. 4 MiB fits Old 3DS app memory.
-extern "C" { u32 __stacksize__ = 4 * 1024 * 1024; }
+extern "C" {
+u32 __stacksize__ = 4 * 1024 * 1024;
+// libctru splits free app memory evenly between the heap and linear (GPU/DSP)
+// memory by default. Recompiled code leaves an Old 3DS little room; the
+// framebuffers, console and audio buffers need about 1 MiB of linear memory,
+// so keep 2 MiB there and give the rest to the heap (ROM image + runtime).
+u32 __ctru_linear_heap_size = 2 * 1024 * 1024;
+}
 
 namespace gbarecomp {
 namespace {
@@ -48,9 +56,16 @@ int n3ds_main(int (*game_main)(int, char**), int, char** argv) {
     // New 3DS: 804 MHz clock and L2 cache. No effect on an Old 3DS.
     osSetSpeedupEnable(true);
 
+    // Diagnostic replay recording costs memory, CPU and SD writes.
+    setenv("GBARECOMP_DIAGNOSTICS", "0", 1);
+
     const std::string dir = GBARECOMP_3DS_DATA_DIR;
     mkdir(dir.c_str(), 0777);
-    std::printf("gbarecomp 3DS\ndata: %s\n", dir.c_str());
+    s64 app_mem = 0;
+    svcGetSystemInfo(&app_mem, 0, 1);  // APPLICATION region size
+    std::printf("gbarecomp 3DS\ndata: %s\napp memory: %lld KiB, heap free: %lu KiB\n",
+                dir.c_str(), static_cast<long long>(app_mem / 1024),
+                static_cast<unsigned long>(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024));
 
     const std::string rom = dir + "rom.gba";
     if (!exists(rom)) {

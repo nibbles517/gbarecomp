@@ -74,6 +74,7 @@
 #include "arm_ir.h"
 #include "sha1.h"
 #include "mp2k_native.h"
+#include "gba_waitstates.h"
 
 using gbarecomp::Config;
 using gbarecomp::CpuMode;
@@ -1483,6 +1484,16 @@ int main(int argc, char** argv) {
         finder.set_aot_scan_range(
             cfg.program.aot_scan_start, cfg.program.aot_scan_end);
         finder.set_static_resume_all(cfg.program.static_resume_all);
+        if (cfg.codegen.lean) {
+            gbarecomp::g_lean_codegen.active = true;
+            gba::waits_reset(gbarecomp::g_lean_codegen.waits);
+            gba::waits_apply_waitcnt(gbarecomp::g_lean_codegen.waits,
+                                     static_cast<uint16_t>(cfg.codegen.lean_waitcnt));
+            std::fprintf(stderr, "==> Lean codegen: WAITCNT 0x%04X (ROM WS0 n16=%u s16=%u)\n",
+                         cfg.codegen.lean_waitcnt,
+                         unsigned(gbarecomp::g_lean_codegen.waits.n16[8]),
+                         unsigned(gbarecomp::g_lean_codegen.waits.s16[8]));
+        }
     } else if (effective_rom_base == 0x02000000u && rom.size() <= 0x40000u) {
         // Multiboot images can install interrupt vectors by copying a
         // callback table to IWRAM. Follow reachable table references

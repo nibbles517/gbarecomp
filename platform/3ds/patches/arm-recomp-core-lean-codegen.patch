@@ -1,0 +1,127 @@
+From b010f068952a06afb7f4bdd385144422761f1e89 Mon Sep 17 00:00:00 2001
+From: nibbles517 <nibbles517@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:16:03 -0600
+Subject: [PATCH] armv4t_gba: opt-in lean emission (store/MSR-gated observer
+ checks, build-time fetch waits)
+
+---
+ profiles/armv4t_gba/arm_codegen.cpp | 29 +++++++++++++++++++++++++++++
+ profiles/armv4t_gba/arm_codegen.h   | 21 +++++++++++++++++++++
+ 2 files changed, 50 insertions(+)
+
+diff --git a/profiles/armv4t_gba/arm_codegen.cpp b/profiles/armv4t_gba/arm_codegen.cpp
+index 50ae7c0..aed6801 100644
+--- a/profiles/armv4t_gba/arm_codegen.cpp
++++ b/profiles/armv4t_gba/arm_codegen.cpp
+@@ -174,12 +174,26 @@ uint32_t region_fixed_wait(uint32_t region, bool thumb) {
+     return (!thumb && (region == 0x5u || region == 0x6u)) ? 1u : 0u;
+ }
+ 
++// Lean mode's build-time wait table (CodegenCtx::lean_waits), bound for the
++// duration of one emit call. Code generation is single-threaded per call.
++thread_local const RuntimeWaitTable* t_lean_waits = nullptr;
++struct LeanWaitsScope {
++    const RuntimeWaitTable* saved;
++    explicit LeanWaitsScope(const RuntimeWaitTable* w) : saved(t_lean_waits) { t_lean_waits = w; }
++    ~LeanWaitsScope() { t_lean_waits = saved; }
++};
++
+ std::string fetch_wait_expr(uint32_t pc, bool thumb, bool sequential) {
+     const uint32_t region = code_region(pc);
+     if (region > 0xFu) return "0u";
+     if (!region_waits_dynamic(region)) {
+         return std::to_string(region_fixed_wait(region, thumb)) + "u";
+     }
++    if (t_lean_waits) {
++        const uint8_t* row = sequential ? (thumb ? t_lean_waits->s16 : t_lean_waits->s32)
++                                        : (thumb ? t_lean_waits->n16 : t_lean_waits->n32);
++        return std::to_string(static_cast<unsigned>(row[region])) + "u";
++    }
+     char buf[64];
+     std::snprintf(buf, sizeof(buf), "(uint32_t)g_runtime_waits.%c%s[%u]",
+                   sequential ? 's' : 'n', thumb ? "16" : "32",
+@@ -1518,6 +1532,9 @@ static std::string emit_reference_instr(const Instr& ins, const CodegenCtx& ctx,
+          code_region(ctx.current_function_addr) != code_region(ins.pc))) {
+         throw std::invalid_argument("runtime PC base requires canonical RAM/cartridge IR");
+     }
++    if (ctx.lean_slow_path && !ctx.block_timing)
++        throw std::invalid_argument("lean_slow_path requires block_timing");
++    const LeanWaitsScope lean_waits_scope(ctx.lean_waits);
+     if (not_implemented) *not_implemented = false;
+     const bool run_accounting = !ctx.native_region &&
+         !guest_instruction_counter.empty() && run_remaining != 0;
+@@ -1572,6 +1589,8 @@ static std::string emit_reference_instr(const Instr& ins, const CodegenCtx& ctx,
+             : "runtime_block_boundary(_p)";
+         if (ctx.block_leader)
+             s << "    { const uint32_t _p = _blk; _blk = 0u; if (" << boundary << ") " << yield_return << " }\n";
++        else if (ctx.lean_slow_path && !ctx.slow_path_pending)
++            return;
+         else
+             s << "    if (g_runtime_slow_path) { const uint32_t _p = _blk; _blk = 0u; if (" << boundary << ") " << yield_return << " }\n";
+     };
+@@ -1785,6 +1804,16 @@ bool ArmCodegen::instruction_run_ends_after(const Instr& ins) {
+         ins.op == IrOp::BLX_reg || ins.op == IrOp::BL_suffix || ins.op == IrOp::SWI;
+ }
+ 
++bool ArmCodegen::may_raise_slow_path(const Instr& ins) {
++    switch (ins.op) {
++    case IrOp::STR: case IrOp::STRB: case IrOp::STRH: case IrOp::STM:
++    case IrOp::SWP: case IrOp::SWPB: case IrOp::MSR:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ std::string ArmCodegen::emit_instruction_run_begin(const std::string& counter,
+                                                    uint32_t count) {
+     return counter.empty() || count == 0 ? std::string{} :
+diff --git a/profiles/armv4t_gba/arm_codegen.h b/profiles/armv4t_gba/arm_codegen.h
+index a7fe257..caff14e 100644
+--- a/profiles/armv4t_gba/arm_codegen.h
++++ b/profiles/armv4t_gba/arm_codegen.h
+@@ -34,6 +34,7 @@
+ #include <vector>
+ 
+ #include "arm_ir.h"
++#include "runtime_arm_types.h"
+ 
+ namespace armv4t {
+ 
+@@ -126,6 +127,23 @@ struct CodegenCtx {
+     // Set by the caller for the instruction that starts a block in
+     // block_timing mode: span starts, in-body goto targets and resume aliases.
+     bool block_leader = false;
++    // ── Lean emission (opt-in; every field off reproduces the output above) ──
++    // For memory-constrained hosts that trade instruction-level observability
++    // for size and speed. Requires block_timing.
++    //
++    // lean_slow_path: a non-leader tests g_runtime_slow_path only when the
++    // previous instruction could have raised its one-shot bit (a store that
++    // may hit I/O, or an MSR; see may_raise_slow_path). Persistent reasons
++    // (debugger, instruction trace, forced interpretation, sessions) are not
++    // observed between block leaders in this mode.
++    bool lean_slow_path = false;
++    // Set by the caller per instruction in lean_slow_path mode.
++    bool slow_path_pending = true;
++    // Fixed wait-state table for code-fetch and refill costs, captured at
++    // build time from the title's steady-state WAITCNT. Replaces the
++    // g_runtime_waits loads for statically known code regions. nullptr keeps
++    // the live table.
++    const RuntimeWaitTable* lean_waits = nullptr;
+ };
+ 
+ // Function-entry declaration required by block_timing bodies.
+@@ -182,6 +200,9 @@ public:
+                                   const std::string& guest_instruction_counter,
+                                   uint32_t remaining_including_current);
+     static bool instruction_run_ends_after(const Instr& i);
++    // True for instructions that can set g_runtime_slow_path's one-shot bit:
++    // stores (an I/O address is not known statically) and MSR.
++    static bool may_raise_slow_path(const Instr& i);
+     static std::string emit_instruction_run_begin(const std::string& counter,
+                                                   uint32_t count);
+     static std::string emit_instruction_run_refund(const std::string& counter,
+-- 
+2.43.0
+

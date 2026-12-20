@@ -749,6 +749,28 @@ bool load_config(const std::string& path, Config& out) {
     }
 
     // [program]
+    if (auto cg = tbl["codegen"]; cg) {
+        if (!cg.is_table()) {
+            std::fprintf(stderr, "%s[codegen] must be a table in %s\n",
+                         kAbortHeader, path.c_str());
+            return false;
+        }
+        const auto& t = *cg.as_table();
+        bool ok = true;
+        std::string err;
+        out.codegen.lean = t["lean"].value_or(false);
+        out.codegen.lean_waitcnt_set = t.contains("lean_waitcnt");
+        if (out.codegen.lean_waitcnt_set)
+            out.codegen.lean_waitcnt = get_u32_field(t, "lean_waitcnt", true, ok, err);
+        if (!ok || out.codegen.lean_waitcnt > 0xFFFFu ||
+            (out.codegen.lean && !out.codegen.lean_waitcnt_set)) {
+            std::fprintf(stderr,
+                "%s[codegen]: lean requires lean_waitcnt, a 16-bit WAITCNT value%s%s\n",
+                kAbortHeader, err.empty() ? "" : ": ", err.c_str());
+            return false;
+        }
+    }
+
     auto prog_node = tbl["program"];
     if (!prog_node.is_table()) {
         std::fprintf(stderr,

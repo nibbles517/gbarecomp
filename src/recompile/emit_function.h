@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include "function_finder.h"  // gbarecomp::Function, CpuMode
+#include "runtime_arm_types.h"  // RuntimeWaitTable
 
 namespace gbarecomp {
 
@@ -63,6 +64,14 @@ void emit_function_body(
 // Build default for production emission (gba_recompile and runtime self-heal):
 // block CPU timing unless GBARECOMP_CPU_TIMING_IMPLEMENTATION=LLE selected the
 // exact per-instruction emission.
+// Lean emission profile (ConfigCodegen::lean). Process-wide: set once by the
+// recompiler before emitting. Inactive leaves the maintained output unchanged.
+struct LeanCodegen {
+    bool active = false;
+    RuntimeWaitTable waits{};
+};
+extern LeanCodegen g_lean_codegen;
+
 constexpr bool kDefaultBlockCpuTiming =
 #if defined(GBARECOMP_CPU_TIMING_EXACT)
     false;

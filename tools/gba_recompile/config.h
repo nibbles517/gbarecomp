@@ -141,9 +141,21 @@ struct ConfigExcludeFunc {
     std::string reason;     // required
 };
 
+// [codegen] — emission profile. Absent: the maintained exact output.
+struct ConfigCodegen {
+    // Lean emission for memory-constrained hosts (3DS): no per-instruction
+    // guest-instruction accounting, observer checks only after stores/MSR,
+    // and build-time fetch wait states from `lean_waitcnt`.
+    bool     lean = false;
+    // The title's steady-state WAITCNT (0x04000204) value. Required with lean.
+    uint32_t lean_waitcnt = 0;
+    bool     lean_waitcnt_set = false;
+};
+
 struct Config {
     std::string             source_path;  // path the config was loaded from
     ConfigProgram           program;
+    ConfigCodegen           codegen;
     ConfigIdentity          identity;
     std::vector<ConfigExtraFunc>    extra_funcs;
     std::vector<ConfigResumeRange>  resume_ranges;

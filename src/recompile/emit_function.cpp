@@ -17,6 +17,7 @@
 #include "arm_ir.h"
 
 namespace gbarecomp {
+LeanCodegen g_lean_codegen;
 
 namespace {
 
@@ -252,6 +253,12 @@ std::string emit_function_body_str(
     const uint32_t region = fn.addr >> 24;
     const bool block = block_timing && (region == 2u || region == 3u || (region >= 8u && region <= 13u));
     ctx.block_timing = block;
+    // Lean: cartridge/RAM code only (block-timed), never the BIOS.
+    const bool lean = block && g_lean_codegen.active;
+    if (lean) {
+        ctx.lean_slow_path = true;
+        ctx.lean_waits = &g_lean_codegen.waits;
+    }
     if (block) {
         native_regions = false;  // superseded: no per-instruction calls remain to remove
         out += armv4t::block_timing_prologue();
@@ -596,7 +603,8 @@ std::string emit_function_body_str(
     // escape/ref/end entries do delimit runs: they may bypass an earlier
     // ordinary charge after settling their accepted prefix independently.
 #if defined(ARMV4T_GBA_HAS_RUN_INSTRUCTION_ACCOUNTING)
-    constexpr const char* instruction_counter="g_runtime_compiled_guest_instructions";
+    // Lean emission drops guest-instruction accounting (coverage diagnostics).
+    const char* instruction_counter = lean ? "" : "g_runtime_compiled_guest_instructions";
     std::unordered_set<uint32_t> run_leaders=backward_targets;
     std::unordered_map<uint32_t,uint32_t> run_remaining;
     std::vector<std::vector<armv4t::Instr>> decoded_spans;
@@ -778,6 +786,12 @@ std::string emit_function_body_str(
                 , instruction_counter, remaining
 #endif
             );
+            // Lean: the next non-leader checks the observer flag only after a
+            // store/MSR. Resume aliases are entered from dispatch, which has
+            // just serviced it; leaders always take the full boundary. Other
+            // in-body jumps may defer a device store's effect to the next
+            // leader, within the block-timing contract.
+            ctx.slow_path_pending = armv4t::ArmCodegen::may_raise_slow_path(ins);
             if (runtime_ram_placement) {
                 uint32_t opcode = 0;
                 for (uint32_t b = 0; b < step; ++b)
