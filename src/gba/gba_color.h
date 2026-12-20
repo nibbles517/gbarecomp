@@ -31,9 +31,9 @@ inline uint16_t blend_alpha_gba555(uint16_t top,
     // the 4-bit division), and carries a sixth green precision bit in palette
     // bit 15. Only after blending is green reduced to the displayed 5 bits.
     // Doing this on already-expanded RGB888 values produces subtly wrong colors.
-    const uint32_t r = std::min(31u, (tr * eva + br * evb + 8u) >> 4);
-    const uint32_t g6 = std::min(63u, (tg * eva + bg * evb + 8u) >> 4);
-    const uint32_t b = std::min(31u, (tb * eva + bb * evb + 8u) >> 4);
+    const uint32_t r = std::min<uint32_t>(31u, (tr * eva + br * evb + 8u) >> 4);
+    const uint32_t g6 = std::min<uint32_t>(63u, (tg * eva + bg * evb + 8u) >> 4);
+    const uint32_t b = std::min<uint32_t>(31u, (tb * eva + bb * evb + 8u) >> 4);
     return static_cast<uint16_t>((b << 10) | ((g6 >> 1) << 5) | r);
 }
 

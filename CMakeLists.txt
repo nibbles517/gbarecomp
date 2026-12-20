@@ -381,7 +381,7 @@ add_library(gbarecomp_armv4t STATIC
 target_include_directories(gbarecomp_armv4t PUBLIC
     src/armv4t
     ${GBA_ARM_RECOMP_CORE_INCLUDE_DIRS})
-set_property(TARGET gbarecomp_armv4t PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET gbarecomp_armv4t PROPERTY POSITION_INDEPENDENT_CODE ${GBARECOMP_PIC})
 if(GBARECOMP_NATIVE_REGIONS)
     if(NOT GBARECOMP_CPU_TIMING_IMPLEMENTATION STREQUAL "LLE")
         message(FATAL_ERROR "GBARECOMP_NATIVE_REGIONS is superseded by block CPU timing (the default); "
@@ -410,7 +410,7 @@ add_library(gbarecomp_recompile_core STATIC
 )
 target_include_directories(gbarecomp_recompile_core PUBLIC src/recompile)
 target_link_libraries(gbarecomp_recompile_core PUBLIC gbarecomp_armv4t)
-set_property(TARGET gbarecomp_recompile_core PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET gbarecomp_recompile_core PROPERTY POSITION_INDEPENDENT_CODE ${GBARECOMP_PIC})
 if(GBARECOMP_CPU_TIMING_IMPLEMENTATION STREQUAL "LLE")
     target_compile_definitions(gbarecomp_recompile_core PUBLIC GBARECOMP_CPU_TIMING_EXACT=1)
 endif()
@@ -473,7 +473,7 @@ endif()
 # does NOT link gbarecomp_debug; that would invert the layering).
 target_include_directories(gbarecomp_gba PRIVATE src/debug)
 target_link_libraries(gbarecomp_gba PUBLIC gbarecomp_armv4t)
-set_property(TARGET gbarecomp_gba PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET gbarecomp_gba PROPERTY POSITION_INDEPENDENT_CODE ${GBARECOMP_PIC})
 
 # ─────────────────────────────────────────────────────────────────────────────
 # heal_gate — P6 differential-gate primitives (snapshot/journal/diff). PURE:
@@ -483,7 +483,7 @@ set_property(TARGET gbarecomp_gba PROPERTY POSITION_INDEPENDENT_CODE ON)
 add_library(gbarecomp_heal_gate STATIC src/runtime/heal_gate.cpp)
 target_include_directories(gbarecomp_heal_gate PUBLIC src/runtime)
 target_link_libraries(gbarecomp_heal_gate PUBLIC gbarecomp_gba)
-set_property(TARGET gbarecomp_heal_gate PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET gbarecomp_heal_gate PROPERTY POSITION_INDEPENDENT_CODE ${GBARECOMP_PIC})
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/GbaRuntimeTargets.cmake")
 
@@ -686,7 +686,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
     target_link_libraries(gbarecomp_runtime PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
-set_property(TARGET gbarecomp_runtime PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET gbarecomp_runtime PROPERTY POSITION_INDEPENDENT_CODE ${GBARECOMP_PIC})
 if(GBARECOMP_SDL2_OK)
     target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_HAVE_SDL2)
     # Use plain -I (not -isystem) for SDL2 headers. -isystem on a path
@@ -722,7 +722,7 @@ target_include_directories(gbarecomp_debug PUBLIC src/debug)
 # ws_provenance.cpp + cosim_state.cpp consult the active bus via runtime_bus_bridge.h.
 target_include_directories(gbarecomp_debug PRIVATE src/runtime)
 target_link_libraries(gbarecomp_debug PUBLIC gbarecomp_gba)
-set_property(TARGET gbarecomp_debug PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET gbarecomp_debug PROPERTY POSITION_INDEPENDENT_CODE ${GBARECOMP_PIC})
 # Engine revision stamped into diagnostic replays (docs/DIAGNOSTIC_REPLAY.md),
 # regenerated every build so a replay always names the compiled engine.
 # Release scripts building from a copied tree without .git set
@@ -965,6 +965,11 @@ if(EXISTS ${GBA_SUITE_ROOT}/thumb/thumb.gba)
 else()
     message(STATUS "gbarecomp: gba-suite thumb.gba not found; "
                    "skipping test_rom_thumb target")
+endif()
+
+# Nintendo 3DS: CPU conformance apps built from host-generated guest code.
+if(CMAKE_SYSTEM_NAME STREQUAL "Nintendo3DS")
+    include(platform/3ds/cpu_tests.cmake)
 endif()
 
 # bios_smoke — Phase 2.1 canary. Loads bios/gba_bios.bin, runs the

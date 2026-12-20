@@ -269,6 +269,18 @@ bool load_and_resolve(const std::string& dll, uint32_t pc,
     *out_fn = fn;
     return true;
 }
+#elif defined(__3DS__)
+// 3DS homebrew has neither child processes nor a dynamic loader. Runtime
+// overlays are unavailable; unresolved code stays on the interpreter tier.
+int run_process(const std::string&, const std::string&, std::string* err) {
+    if (err) *err = "runtime overlay compilation is unavailable on 3DS";
+    return -1;
+}
+bool load_and_resolve(const std::string& dll, uint32_t, const GbaOverlayCallbacks*,
+                      void**, void (**)(void), std::string* err) {
+    if (err) *err = "cannot load " + dll + ": no dynamic loader on 3DS";
+    return false;
+}
 #else
 #include <dlfcn.h>
 

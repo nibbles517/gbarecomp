@@ -968,8 +968,8 @@ GbaAudio::StereoFrame GbaAudio::mix_one_sample(uint32_t direct_slot, bool includ
         tap->direct_b = include_direct
             ? static_cast<int16_t>(fifo_b_.samples[direct_slot]) : 0;
     }
-    return {static_cast<int16_t>(std::clamp(out_left,-32767,32767)),
-            static_cast<int16_t>(std::clamp(out_right,-32767,32767))};
+    return {static_cast<int16_t>(std::clamp<int32_t>(out_left,-32767,32767)),
+            static_cast<int16_t>(std::clamp<int32_t>(out_right,-32767,32767))};
 }
 
 void GbaAudio::configure_shadow(const std::vector<Mp2kSig>& sigs,
@@ -1118,9 +1118,9 @@ void GbaAudio::mix_slot(uint32_t slot) {
             (direct_a_left_ ? a : 0.0f) + (direct_b_left_ ? b : 0.0f);
         const float direct_right =
             (direct_a_right_ ? a : 0.0f) + (direct_b_right_ ? b : 0.0f);
-        s.left = static_cast<int16_t>(std::clamp(
+        s.left = static_cast<int16_t>(std::clamp<int32_t>(
             static_cast<int32_t>(s.left)+static_cast<int32_t>(direct_left*48.0f),-32767,32767));
-        s.right = static_cast<int16_t>(std::clamp(
+        s.right = static_cast<int16_t>(std::clamp<int32_t>(
             static_cast<int32_t>(s.right)+static_cast<int32_t>(direct_right*48.0f),-32767,32767));
     } else {
         psg_lp_[0].primed = psg_lp_[1].primed = false;

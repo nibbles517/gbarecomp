@@ -87,10 +87,10 @@ inline ViewGeometry density_driven_view_geometry(int drawable_width, int drawabl
                                                  std::uint32_t engine_max_height) {
     ViewGeometry result;
     if (drawable_width <= 0 || drawable_height <= 0) return result;
-    const double max_w = static_cast<double>(std::clamp(
-        game_max_width, 240u, std::max(240u, engine_max_width)));
-    const double max_h = static_cast<double>(std::clamp(
-        game_max_height, 160u, std::max(160u, engine_max_height)));
+    const double max_w = static_cast<double>(std::clamp<uint32_t>(
+        game_max_width, 240u, std::max<uint32_t>(240u, engine_max_width)));
+    const double max_h = static_cast<double>(std::clamp<uint32_t>(
+        game_max_height, 160u, std::max<uint32_t>(160u, engine_max_height)));
     const double dw = drawable_width, dh = drawable_height;
     const double target = std::max(0.25, static_cast<double>(drawable_px_per_mm)) *
                           std::max(0.05, static_cast<double>(mm_per_logical_px)) *
@@ -124,7 +124,7 @@ inline ViewGeometry resize_driven_view_geometry(int drawable_width, int drawable
                                                 game_max_width, engine_max_width);
     auto result = resolve_view_geometry(width, game_max_width, false, engine_max_width);
     if (drawable_width > 0 && drawable_height > 0 && width == 240) {
-        const auto maximum = std::clamp(game_max_height, 160u, std::max(160u, engine_max_height));
+        const auto maximum = std::clamp<uint32_t>(game_max_height, 160u, std::max<uint32_t>(160u, engine_max_height));
         const auto height = (std::uint64_t(drawable_height) * 240 + drawable_width / 2) / drawable_width;
         result.height = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(height, 160, maximum));
         result.extra_top = (result.height - 160) / 2;

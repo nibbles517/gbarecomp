@@ -196,7 +196,7 @@ bool enter_interrupt_service(GbaBus& bus) {
         runtime_tick(2);
         return true;
     }
-    cycles += push_frame(std::array{g_cpu.R[4], 0x170u});
+    cycles += push_frame(std::array<uint32_t, 2>{g_cpu.R[4], 0x170u});
     g_cpu.R[3] = 0;
     g_cpu.R[4] = 1;
     g_cpu.R[12] = kIoBase;
