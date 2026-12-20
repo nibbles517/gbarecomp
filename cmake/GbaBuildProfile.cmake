@@ -90,6 +90,10 @@ elseif(_gba_android)
     else()
         set(GBARECOMP_PICTURE_BACKEND native-gpu CACHE STRING "Experimental Android native GPU picture path" FORCE)
     endif()
+elseif(_gba_3ds)
+    # The 3DS has no GPU path for native draw jobs: use the established
+    # software scanline picture (the Android legacy renderer).
+    set(GBARECOMP_PICTURE_BACKEND android-legacy CACHE STRING "3DS software scanline picture path" FORCE)
 elseif(GBARECOMP_PICTURE_BACKEND STREQUAL lle OR GBARECOMP_PICTURE_BACKEND STREQUAL android-legacy)
     set(GBARECOMP_PICTURE_BACKEND native-gpu CACHE STRING "Native picture backend" FORCE)
 endif()

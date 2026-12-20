@@ -1,0 +1,15 @@
+diff --git a/src/atomic_file.c b/src/atomic_file.c
+index b62c9d8..2447c85 100644
+--- a/src/atomic_file.c
++++ b/src/atomic_file.c
+@@ -3,6 +3,10 @@
+ #ifndef _WIN32
+ #define _POSIX_C_SOURCE 200809L
+ #endif
++#include <limits.h>
++#ifndef SSIZE_MAX
++#define SSIZE_MAX ((ssize_t)(SIZE_MAX >> 1))
++#endif
+ #include "recomp_persistence/atomic_file.h"
+ #include <errno.h>
+ #include <limits.h>
