@@ -3371,7 +3371,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                     s.dma_unit, s.dma_bulk, s.interp, s.scanlines, s.device_runs};
                 for (int i = 0; i < 10; ++i) sum_units[i] += u[i];
             }
-            ring[total % kSize] = s;
+            // Release builds keep no per-frame history (the ring is empty);
+            // the 3DS readout records totals only.
+            if (!ring.empty()) ring[total % kSize] = s;
             ++total;
         }
         void report() const {
@@ -3391,7 +3393,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 sum_us[9] / n / 1000.0, pct(0), pct(1), pct(2), pct(3), pct(4), pct(5), pct(6),
                 pct(7), pct(8));
             // Tails over the ring (the most recent kSize frames, first excluded).
-            const uint64_t m = std::min<uint64_t>(total - 1, kSize - 1);
+            const uint64_t m = ring.empty() ? 0 : std::min<uint64_t>(total - 1, kSize - 1);
             std::vector<uint32_t> t;
             t.reserve(m);
             for (uint64_t i = 0; i < m; ++i) t.push_back(ring[(total - 1 - i) % kSize].total_us());
@@ -3414,7 +3416,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
             std::fprintf(f, "frame,guest_us,devices_us,scanline_us,diag_us,render_us,present_us,"
                             "audio_us,pump_us,pacer_us,compile_us,ticks,bus,swi_lle,swi_hle,"
                             "firmware_hle,dma_unit,dma_bulk,interp,scanlines,device_runs\n");
-            const uint64_t n = std::min<uint64_t>(total, kSize);
+            const uint64_t n = ring.empty() ? 0 : std::min<uint64_t>(total, kSize);
             for (uint64_t i = 0; i < n; ++i) {
                 const FramePhaseSample& s = ring[(total - n + i) % kSize];
                 std::fprintf(f, "%llu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
