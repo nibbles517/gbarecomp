@@ -1,8 +1,8 @@
 From b010f068952a06afb7f4bdd385144422761f1e89 Mon Sep 17 00:00:00 2001
 From: nibbles517 <nibbles517@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 22:16:03 -0600
-Subject: [PATCH] armv4t_gba: opt-in lean emission (store/MSR-gated observer
- checks, build-time fetch waits)
+Subject: [PATCH 1/2] armv4t_gba: opt-in lean emission (store/MSR-gated
+ observer checks, build-time fetch waits)
 
 ---
  profiles/armv4t_gba/arm_codegen.cpp | 29 +++++++++++++++++++++++++++++
@@ -119,6 +119,290 @@ index a7fe257..caff14e 100644
 +    // True for instructions that can set g_runtime_slow_path's one-shot bit:
 +    // stores (an I/O address is not known statically) and MSR.
 +    static bool may_raise_slow_path(const Instr& i);
+     static std::string emit_instruction_run_begin(const std::string& counter,
+                                                   uint32_t count);
+     static std::string emit_instruction_run_refund(const std::string& counter,
+-- 
+2.43.0
+
+
+From d00adde5b872f32cd07df3090cf33e1510787e54 Mon Sep 17 00:00:00 2001
+From: nibbles517 <nibbles517@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:17:39 -0600
+Subject: [PATCH 2/2] armv4t_gba lean: per-flag liveness, PC-store elision,
+ inline-helper rewrite
+
+---
+ profiles/armv4t_gba/arm_codegen.cpp | 162 ++++++++++++++++++++++++++--
+ profiles/armv4t_gba/arm_codegen.h   |  27 +++++
+ 2 files changed, 183 insertions(+), 6 deletions(-)
+
+diff --git a/profiles/armv4t_gba/arm_codegen.cpp b/profiles/armv4t_gba/arm_codegen.cpp
+index aed6801..797142f 100644
+--- a/profiles/armv4t_gba/arm_codegen.cpp
++++ b/profiles/armv4t_gba/arm_codegen.cpp
+@@ -11,6 +11,7 @@
+ #include <vector>
+ 
+ namespace armv4t {
++std::string lean_inline_source(const std::string& source);
+ 
+ namespace {
+ 
+@@ -779,7 +780,24 @@ bool emit_data_processing(std::ostringstream& body, const Instr& ins,
+                  << indent << "    return;\n"
+                  << indent << "}\n";
+         }
+-        if (is_logical) {
++        const uint8_t dead = ctx.lean_dead_flags;
++        const bool nz_live = (dead & (kLeanFlagN | kLeanFlagZ)) != (kLeanFlagN | kLeanFlagZ);
++        if (dead && is_logical) {
++            // Lean: write only the flags a later reader can observe.
++            const bool c_live = !(dead & kLeanFlagC) && o2.carry_expr != "cpsr_c()";
++            if (nz_live && c_live)
++                body << indent << "arm_set_nzc_logic(" << r_var << ", " << o2.carry_expr << ");\n";
++            else if (nz_live)
++                body << indent << "arm_set_nz(" << r_var << ");\n";
++            else if (c_live)
++                body << indent << "lean_set_c(" << o2.carry_expr << ");\n";
++        } else if (dead && !excpt_return && !spsr_restore_test &&
++                   (dead & kLeanFlagsAll) == kLeanFlagsAll) {
++            // Lean: every flag this arithmetic op writes is dead.
++        } else if (dead && !excpt_return && !spsr_restore_test &&
++                   (dead & (kLeanFlagC | kLeanFlagV)) == (kLeanFlagC | kLeanFlagV)) {
++            body << indent << "arm_set_nz(" << r_var << ");\n";
++        } else if (is_logical) {
+             // For S=1 logical: N/Z from result, C from shifter carry.
+             body << indent << "arm_set_nzc_logic(" << r_var << ", "
+                  << o2.carry_expr << ");\n";
+@@ -1330,7 +1348,9 @@ bool emit_multiply(std::ostringstream& body, const Instr& ins,
+             body << indent << "uint32_t " << rv << " = g_cpu.R[" << rm
+                  << "] * g_cpu.R[" << rs << "];\n";
+             body << indent << "g_cpu.R[" << rd << "] = " << rv << ";\n";
+-            if (ins.set_flags) body << indent << "arm_set_nz(" << rv << ");\n";
++            if (ins.set_flags && (ctx.lean_dead_flags & (kLeanFlagN | kLeanFlagZ)) !=
++                                     (kLeanFlagN | kLeanFlagZ))
++                body << indent << "arm_set_nz(" << rv << ");\n";
+             return true;
+         }
+         case IrOp::MLA: {
+@@ -1341,7 +1361,9 @@ bool emit_multiply(std::ostringstream& body, const Instr& ins,
+             body << indent << "uint32_t " << rv << " = g_cpu.R[" << rm
+                  << "] * g_cpu.R[" << rs << "] + g_cpu.R[" << rn << "];\n";
+             body << indent << "g_cpu.R[" << rd << "] = " << rv << ";\n";
+-            if (ins.set_flags) body << indent << "arm_set_nz(" << rv << ");\n";
++            if (ins.set_flags && (ctx.lean_dead_flags & (kLeanFlagN | kLeanFlagZ)) !=
++                                     (kLeanFlagN | kLeanFlagZ))
++                body << indent << "arm_set_nz(" << rv << ");\n";
+             return true;
+         }
+         case IrOp::UMULL: {
+@@ -1626,7 +1648,8 @@ static std::string emit_reference_instr(const Instr& ins, const CodegenCtx& ctx,
+     // The generated bodies use static PC semantics for operand reads, so
+     // keeping R15 at the current instruction PC here is only for the
+     // exception/IRQ resume state read by runtime_irq/runtime_swi.
+-    os << "    g_cpu.R[15] = " << pc_expr(ins.pc, ctx) << ";\n";
++    if (ctx.lean_store_pc_start)
++        os << "    g_cpu.R[15] = " << pc_expr(ins.pc, ctx) << ";\n";
+     if (block) {
+         // runtime_block_boundary() runs the armed instruction fingerprint
+         // itself; arming it forces the boundary on every instruction.
+@@ -1762,17 +1785,49 @@ static std::string emit_reference_instr(const Instr& ins, const CodegenCtx& ctx,
+     // already set R15 and ticked _cyc before returning, so for them this
+     // is dead code; it is the live path for fall-through ops and the
+     // cond-fail case (where _cyc is the 1-cycle fetch baseline).
+-    os << "    g_cpu.R[15] = "
+-       << pc_expr(ins.pc + (ins.thumb ? 2u : 4u), ctx) << ";\n";
++    if (ctx.lean_store_pc_end)
++        os << "    g_cpu.R[15] = "
++           << pc_expr(ins.pc + (ins.thumb ? 2u : 4u), ctx) << ";\n";
+     if (block)
+         os << "    _blk = " << cyc_var << ";\n";
+     else
+         os << "    " << tick_call(cyc_var, true) << ";\n";
+     std::string source = os.str();
+     if (ok && !accounting.empty()) source.insert(accounting_at, accounting);
++    if (ctx.lean_inline) source = lean_inline_source(source);
+     return source;
+ }
+ 
++// Lean: identifier-exact rewrite to the inline helpers in runtime_arm.h.
++std::string lean_inline_source(const std::string& source) {
++    static const std::unordered_map<std::string,std::string> replacements = {
++        {"arm_set_nz","lean_set_nz"},
++        {"arm_set_nzc_logic","lean_set_nzc_logic"},
++        {"arm_set_nzcv_add","lean_set_nzcv_add"},
++        {"arm_set_nzcv_adc","lean_set_nzcv_adc"},
++        {"arm_set_nzcv_sub","lean_set_nzcv_sub"},
++        {"arm_set_nzcv_sbc","lean_set_nzcv_sbc"},
++        {"cpsr_c","lean_cpsr_c"},
++        {"runtime_mem_cycles","lean_mem_cycles"},
++        {"bus_read_u8","lean_read_u8"},
++        {"bus_read_u16","lean_read_u16"},
++        {"bus_read_u32","lean_read_u32"},
++    };
++    std::string result;
++    result.reserve(source.size());
++    const auto identifier=[](char c) { return (c>='a'&&c<='z') ||
++        (c>='A'&&c<='Z') || (c>='0'&&c<='9') || c=='_'; };
++    for(std::size_t i=0;i<source.size();) {
++        if(!identifier(source[i])) { result+=source[i++]; continue; }
++        const auto start=i;
++        while(i<source.size() && identifier(source[i])) ++i;
++        const auto token=source.substr(start,i-start);
++        const auto found=replacements.find(token);
++        result+=found==replacements.end() ? token : found->second;
++    }
++    return result;
++}
++
+ bool ArmCodegen::supports_native_region(const Instr& ins) {
+     if(ins.is_undefined || ins.is_branch || ins.is_pc_writing) return false;
+     switch(ins.op) {
+@@ -1804,6 +1859,101 @@ bool ArmCodegen::instruction_run_ends_after(const Instr& ins) {
+         ins.op == IrOp::BLX_reg || ins.op == IrOp::BL_suffix || ins.op == IrOp::SWI;
+ }
+ 
++static uint8_t lean_cond_reads(Cond c) {
++    switch (c) {
++    case Cond::EQ: case Cond::NE: return kLeanFlagZ;
++    case Cond::CS: case Cond::CC: return kLeanFlagC;
++    case Cond::MI: case Cond::PL: return kLeanFlagN;
++    case Cond::VS: case Cond::VC: return kLeanFlagV;
++    case Cond::HI: case Cond::LS: return kLeanFlagC | kLeanFlagZ;
++    case Cond::GE: case Cond::LT: return kLeanFlagN | kLeanFlagV;
++    case Cond::GT: case Cond::LE: return kLeanFlagN | kLeanFlagZ | kLeanFlagV;
++    case Cond::AL: return 0;
++    default: return kLeanFlagsAll;
++    }
++}
++
++static bool lean_is_dp(IrOp op) {
++    switch (op) {
++    case IrOp::AND: case IrOp::EOR: case IrOp::SUB: case IrOp::RSB:
++    case IrOp::ADD: case IrOp::ADC: case IrOp::SBC: case IrOp::RSC:
++    case IrOp::TST: case IrOp::TEQ: case IrOp::CMP: case IrOp::CMN:
++    case IrOp::ORR: case IrOp::MOV: case IrOp::BIC: case IrOp::MVN:
++        return true;
++    default: return false;
++    }
++}
++static bool lean_is_logical(IrOp op) {
++    switch (op) {
++    case IrOp::AND: case IrOp::EOR: case IrOp::TST: case IrOp::TEQ:
++    case IrOp::ORR: case IrOp::MOV: case IrOp::BIC: case IrOp::MVN:
++        return true;
++    default: return false;
++    }
++}
++static bool lean_is_mul(IrOp op) {
++    switch (op) {
++    case IrOp::MUL: case IrOp::MLA: case IrOp::UMULL: case IrOp::UMLAL:
++    case IrOp::SMULL: case IrOp::SMLAL:
++        return true;
++    default: return false;
++    }
++}
++
++LeanFlagEffects ArmCodegen::lean_flag_effects(const Instr& ins) {
++    LeanFlagEffects e;
++    e.reads = lean_cond_reads(ins.cond);
++    const bool always = ins.cond == Cond::AL;
++    if (ins.is_undefined || ins.is_branch || ins.is_pc_writing) {
++        e.reads = kLeanFlagsAll;
++        e.barrier = true;
++        return e;
++    }
++    if (lean_is_dp(ins.op)) {
++        if (ins.rd == 15) { e.reads = kLeanFlagsAll; e.barrier = true; return e; }
++        if (ins.op == IrOp::ADC || ins.op == IrOp::SBC || ins.op == IrOp::RSC)
++            e.reads |= kLeanFlagC;
++        if (ins.op2.kind == Op2::Kind::Shifted &&
++            (ins.op2.shifted.by_register || ins.op2.shifted.type == ShiftType::RRX ||
++             (ins.op2.shifted.type == ShiftType::ROR && ins.op2.shifted.imm_or_rs == 0)))
++            e.reads |= kLeanFlagC;  // RRX / a zero register count keep C
++        if (ins.set_flags) {
++            if (lean_is_logical(ins.op)) {
++                e.writes = kLeanFlagN | kLeanFlagZ | kLeanFlagC;
++                e.kills = kLeanFlagN | kLeanFlagZ;  // C may pass through
++            } else {
++                e.writes = e.kills = kLeanFlagsAll;
++            }
++            if (!always) e.kills = 0;
++        }
++        return e;
++    }
++    if (lean_is_mul(ins.op)) {
++        if (ins.set_flags) {
++            // ARMv4 multiplies leave C unpredictable; the lowering writes NZ.
++            e.writes = kLeanFlagN | kLeanFlagZ;
++            e.kills = always ? e.writes : 0;
++        }
++        return e;
++    }
++    switch (ins.op) {
++    case IrOp::LDR: case IrOp::LDRB: case IrOp::LDRH:
++    case IrOp::LDRSB: case IrOp::LDRSH:
++        if (ins.rd == 15) { e.reads = kLeanFlagsAll; e.barrier = true; }
++        return e;
++    default:
++        e.reads = kLeanFlagsAll;
++        e.barrier = true;
++        return e;
++    }
++}
++
++bool ArmCodegen::lean_pc_quiet(const Instr& ins) {
++    if (ins.is_undefined || ins.is_branch || ins.is_pc_writing) return false;
++    if (lean_is_dp(ins.op)) return ins.rd != 15;
++    return lean_is_mul(ins.op);
++}
++
+ bool ArmCodegen::may_raise_slow_path(const Instr& ins) {
+     switch (ins.op) {
+     case IrOp::STR: case IrOp::STRB: case IrOp::STRH: case IrOp::STM:
+diff --git a/profiles/armv4t_gba/arm_codegen.h b/profiles/armv4t_gba/arm_codegen.h
+index caff14e..84bbef4 100644
+--- a/profiles/armv4t_gba/arm_codegen.h
++++ b/profiles/armv4t_gba/arm_codegen.h
+@@ -144,6 +144,27 @@ struct CodegenCtx {
+     // g_runtime_waits loads for statically known code regions. nullptr keeps
+     // the live table.
+     const RuntimeWaitTable* lean_waits = nullptr;
++    // lean_inline: emit the inline lean_* forms (runtime_arm.h) for flag
++    // setters, data-access cycles and bus reads in place of out-of-line calls.
++    bool lean_inline = false;
++    // Flags (kLeanFlag* bits) this instruction writes that no later reader or
++    // observation point can see; their computation is skipped. Set per
++    // instruction by the caller from lean_flag_effects liveness.
++    uint8_t lean_dead_flags = 0;
++    // R15 materialization. Off for instructions with no observation point
++    // (lean_pc_quiet); the trailing store is only needed when control leaves
++    // the straight-line run.
++    bool lean_store_pc_start = true;
++    bool lean_store_pc_end = true;
++};
++
++// NZCV bits for lean flag liveness.
++enum : uint8_t { kLeanFlagN = 8, kLeanFlagZ = 4, kLeanFlagC = 2, kLeanFlagV = 1, kLeanFlagsAll = 15 };
++struct LeanFlagEffects {
++    uint8_t reads = 0;      // flags whose value this instruction consumes
++    uint8_t writes = 0;     // flags it may write
++    uint8_t kills = 0;      // flags it always overwrites (unconditional, definite)
++    bool barrier = false;   // all flags observable once it completes
+ };
+ 
+ // Function-entry declaration required by block_timing bodies.
+@@ -203,6 +224,12 @@ public:
+     // True for instructions that can set g_runtime_slow_path's one-shot bit:
+     // stores (an I/O address is not known statically) and MSR.
+     static bool may_raise_slow_path(const Instr& i);
++    // Flag dataflow for lean liveness. Conservative: anything not a plain
++    // data-processing, multiply or non-PC load is a barrier.
++    static LeanFlagEffects lean_flag_effects(const Instr& i);
++    // True when the instruction reads no state an observer could inspect
++    // (R15): register/flag-only data processing and multiplies.
++    static bool lean_pc_quiet(const Instr& i);
      static std::string emit_instruction_run_begin(const std::string& counter,
                                                    uint32_t count);
      static std::string emit_instruction_run_refund(const std::string& counter,

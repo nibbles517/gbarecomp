@@ -33,7 +33,7 @@ function(gbarecomp_finish_3ds_game target config generated_sources)
         "${GBARECOMP_ROOT}/platform/3ds/runtime/platform_3ds.cpp"
         "${GBARECOMP_ROOT}/platform/3ds/runtime/launcher_stub.cpp")
     target_include_directories(${target} PRIVATE "${GBARECOMP_ROOT}/platform/3ds/runtime")
-    target_link_libraries(${target} PRIVATE ctru m)
+    target_link_libraries(${target} PRIVATE citro2d citro3d ctru m)
     if(GBARECOMP_3DS_DATA_DIR)
         target_compile_definitions(${target} PRIVATE GBARECOMP_3DS_DATA_DIR="${GBARECOMP_3DS_DATA_DIR}")
     else()

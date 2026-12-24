@@ -632,6 +632,67 @@ void runtime_shutdown(void);
 // shared verbatim with the Stage-2 overlay shim.
 #include "runtime_wait_inline.h"
 
+// ── Lean emission helpers ([codegen] lean) ───────────────────────────
+// Inline, semantically identical forms of the out-of-line flag setters,
+// runtime_mem_cycles and the bus reads, for memory-constrained hosts where a
+// call per guest instruction dominates. The lean code generator emits these
+// names; the maintained output never references them.
+#if defined(__GNUC__)
+#define ARM_LEAN_INLINE static inline __attribute__((always_inline))
+#else
+#define ARM_LEAN_INLINE static inline
+#endif
+extern uint8_t* g_lean_ewram;  // active bus EWRAM (256 KiB) or nullptr
+extern uint8_t* g_lean_iwram;  // active bus IWRAM (32 KiB) or nullptr
+ARM_LEAN_INLINE uint32_t lean_cpsr_c(void) { return (g_cpu.cpsr >> 29) & 1u; }
+ARM_LEAN_INLINE void lean_set_nz(uint32_t r) {
+    g_cpu.cpsr = (g_cpu.cpsr & ~(CPSR_N_BIT | CPSR_Z_BIT)) |
+                 (r & 0x80000000u) | (r == 0u ? CPSR_Z_BIT : 0u);
+}
+ARM_LEAN_INLINE void lean_set_c(uint32_t carry) {
+    g_cpu.cpsr = (g_cpu.cpsr & ~CPSR_C_BIT) | (carry ? CPSR_C_BIT : 0u);
+}
+ARM_LEAN_INLINE void lean_set_nzc_logic(uint32_t r, uint32_t carry) {
+    g_cpu.cpsr = (g_cpu.cpsr & ~(CPSR_N_BIT | CPSR_Z_BIT | CPSR_C_BIT)) |
+                 (r & 0x80000000u) | (r == 0u ? CPSR_Z_BIT : 0u) |
+                 (carry ? CPSR_C_BIT : 0u);
+}
+ARM_LEAN_INLINE void lean_set_nzcv_add(uint32_t a, uint32_t b, uint32_t r) {
+    g_cpu.cpsr = (g_cpu.cpsr & ~(CPSR_N_BIT | CPSR_Z_BIT | CPSR_C_BIT | CPSR_V_BIT)) |
+                 (r & 0x80000000u) | (r == 0u ? CPSR_Z_BIT : 0u) |
+                 (r < a ? CPSR_C_BIT : 0u) |
+                 (((~(a ^ b) & (a ^ r)) & 0x80000000u) ? CPSR_V_BIT : 0u);
+}
+ARM_LEAN_INLINE void lean_set_nzcv_sub(uint32_t a, uint32_t b, uint32_t r) {
+    g_cpu.cpsr = (g_cpu.cpsr & ~(CPSR_N_BIT | CPSR_Z_BIT | CPSR_C_BIT | CPSR_V_BIT)) |
+                 (r & 0x80000000u) | (r == 0u ? CPSR_Z_BIT : 0u) |
+                 (a >= b ? CPSR_C_BIT : 0u) |
+                 ((((a ^ b) & (a ^ r)) & 0x80000000u) ? CPSR_V_BIT : 0u);
+}
+ARM_LEAN_INLINE void lean_set_nzcv_adc(uint32_t a, uint32_t b, uint32_t c_in, uint32_t r) {
+    const uint64_t wide = (uint64_t)a + b + c_in;
+    g_cpu.cpsr = (g_cpu.cpsr & ~(CPSR_N_BIT | CPSR_Z_BIT | CPSR_C_BIT | CPSR_V_BIT)) |
+                 (r & 0x80000000u) | (r == 0u ? CPSR_Z_BIT : 0u) |
+                 ((wide >> 32) ? CPSR_C_BIT : 0u) |
+                 (((~(a ^ b) & (a ^ r)) & 0x80000000u) ? CPSR_V_BIT : 0u);
+}
+ARM_LEAN_INLINE void lean_set_nzcv_sbc(uint32_t a, uint32_t b, uint32_t c_in, uint32_t r) {
+    const uint64_t wide = (uint64_t)a + (~b & 0xFFFFFFFFu) + c_in;
+    g_cpu.cpsr = (g_cpu.cpsr & ~(CPSR_N_BIT | CPSR_Z_BIT | CPSR_C_BIT | CPSR_V_BIT)) |
+                 (r & 0x80000000u) | (r == 0u ? CPSR_Z_BIT : 0u) |
+                 ((wide >> 32) ? CPSR_C_BIT : 0u) |
+                 ((((a ^ b) & (a ^ r)) & 0x80000000u) ? CPSR_V_BIT : 0u);
+}
+// Exactly gba::waits_access_cycles over the live table, and EWRAM/IWRAM
+// reads straight from the active bus (exactly GbaBus::native_ram_read; I/O,
+// ROM mapping, BIOS and read overrides take the full bus path). Out of line:
+// one call per access site keeps 3DS-sized binaries small, and each is a few
+// instructions instead of the bus bridge's bookkeeping.
+uint32_t lean_mem_cycles(uint32_t addr, uint32_t width, uint32_t sequential);
+uint8_t lean_read_u8(uint32_t addr);
+uint16_t lean_read_u16(uint32_t addr);
+uint32_t lean_read_u32(uint32_t addr);
+
 #ifdef __cplusplus
 }  // extern "C"
 

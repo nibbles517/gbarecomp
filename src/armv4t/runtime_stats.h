@@ -18,6 +18,16 @@
 #endif
 #define GBARECOMP_STAGE_CLOCK_TSC 1
 #endif
+#if defined(__3DS__)
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include <3ds/types.h>
+#include <3ds/svc.h>
+#ifdef __cplusplus
+}
+#endif
+#endif
 
 struct GbaStageCounters {
     uint64_t ticks = 0;          // runtime_tick calls (per generated instruction + services)
@@ -54,6 +64,10 @@ extern "C" uint8_t g_gba_session_yield;
 inline uint64_t gba_stage_clock() {
 #if defined(GBARECOMP_STAGE_CLOCK_TSC)
     return __rdtsc();
+#elif defined(__3DS__)
+    // The ARM11 system tick (268 MHz): one SVC, no time conversion. libctru's
+    // steady_clock divides in software and dominated short device ticks.
+    return svcGetSystemTick();
 #else
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());

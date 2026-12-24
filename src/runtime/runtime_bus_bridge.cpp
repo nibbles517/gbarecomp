@@ -186,6 +186,48 @@ static RuntimeWaitTable power_on_waits() {
 // Declared extern "C" in runtime_arm.h.
 RuntimeWaitTable g_runtime_waits = power_on_waits();
 
+extern "C" {
+uint8_t* g_lean_ewram = nullptr;
+uint8_t* g_lean_iwram = nullptr;
+
+uint32_t lean_mem_cycles(uint32_t addr, uint32_t width, uint32_t sequential) {
+    const uint32_t region = addr >> 24;
+    if (region > 0xFu) return 1u;
+    if (region == 0xEu || region == 0xFu) return 1u + g_runtime_waits.n16[region];
+    if (width == 4u)
+        return 1u + (sequential ? g_runtime_waits.s32[region] : g_runtime_waits.n32[region]);
+    return 1u + (sequential ? g_runtime_waits.s16[region] : g_runtime_waits.n16[region]);
+}
+
+static inline const uint8_t* lean_ram_ptr(uint32_t addr, uint32_t width) {
+    if (g_runtime_bus_read_override) return nullptr;
+    const uint32_t region = addr >> 24;
+    if (region == 3u) {
+        const uint32_t off = addr & 0x7FFFu;
+        return (g_lean_iwram && off <= 0x8000u - width) ? g_lean_iwram + off : nullptr;
+    }
+    if (region == 2u) {
+        const uint32_t off = addr & 0x3FFFFu;
+        return (g_lean_ewram && off <= 0x40000u - width) ? g_lean_ewram + off : nullptr;
+    }
+    return nullptr;
+}
+uint8_t lean_read_u8(uint32_t addr) {
+    if (const uint8_t* p = lean_ram_ptr(addr, 1u)) return p[0];
+    return bus_read_u8(addr);
+}
+uint16_t lean_read_u16(uint32_t addr) {
+    if (const uint8_t* p = lean_ram_ptr(addr, 2u)) return uint16_t(p[0] | (p[1] << 8));
+    return bus_read_u16(addr);
+}
+uint32_t lean_read_u32(uint32_t addr) {
+    if (const uint8_t* p = lean_ram_ptr(addr, 4u))
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
+               (uint32_t(p[3]) << 24);
+    return bus_read_u32(addr);
+}
+}
+
 namespace gbarecomp {
 
 void runtime_notify_mod_memory_changed() { ++g_idle_disturb_epoch; }
@@ -304,6 +346,9 @@ void sync_bios_access() {
 
 void set_active_bus(gba::GbaBus* bus) {
     g_active_bus = bus;
+    // Lean generated code reads EWRAM/IWRAM through these directly.
+    g_lean_ewram = bus ? bus->ewram_ptr() : nullptr;
+    g_lean_iwram = bus ? bus->iwram_ptr() : nullptr;
     g_runtime_ram_code_view = [](uint32_t address, uint32_t size) -> const uint8_t* {
         return g_active_bus ? g_active_bus->native_code_view(address,size) : nullptr;
     };

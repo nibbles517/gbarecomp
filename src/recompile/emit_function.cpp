@@ -258,6 +258,7 @@ std::string emit_function_body_str(
     if (lean) {
         ctx.lean_slow_path = true;
         ctx.lean_waits = &g_lean_codegen.waits;
+        ctx.lean_inline = true;
     }
     if (block) {
         native_regions = false;  // superseded: no per-instruction calls remain to remove
@@ -718,6 +719,40 @@ std::string emit_function_body_str(
             ctx.runtime_pc_base = "(_ram_base + " +
                 std::to_string(span.start - fn.addr) + "u)";
         }
+        // Lean flag liveness over the span's straight-line code: a flag write
+        // is dead when every path to the next observation point (a block
+        // leader, a barrier instruction, the span end, a native region edge)
+        // overwrites it first. Backward pass; conservative at every barrier.
+        std::unordered_map<uint32_t, uint8_t> lean_dead;
+        if (lean) {
+            std::vector<armv4t::Instr> seq;
+            for (uint32_t p = span.start; p < span.end; p += step) {
+                std::size_t o = 0;
+                if (!source_offset_for(p, step, &o)) break;
+                if (fn.mode == CpuMode::Thumb) {
+                    seq.push_back(armv4t::ThumbDecoder::decode(
+                        static_cast<uint16_t>(rom[o] | (rom[o + 1] << 8)), p));
+                } else {
+                    seq.push_back(armv4t::ArmDecoder::decode(
+                        static_cast<uint32_t>(rom[o]) | (static_cast<uint32_t>(rom[o + 1]) << 8) |
+                        (static_cast<uint32_t>(rom[o + 2]) << 16) |
+                        (static_cast<uint32_t>(rom[o + 3]) << 24), p));
+                }
+            }
+            uint8_t live_next = armv4t::kLeanFlagsAll;
+            for (std::size_t i = seq.size(); i-- > 0;) {
+                const auto& in = seq[i];
+                const auto e = armv4t::ArmCodegen::lean_flag_effects(in);
+                const uint32_t next = in.pc + step;
+                const bool observe_after = e.barrier || i + 1 == seq.size() ||
+                    backward_targets.count(next) != 0 || native_blocks.count(next) != 0 ||
+                    native_ends.count(next) != 0 || native_refs.count(next) != 0;
+                const uint8_t after = observe_after ? uint8_t(armv4t::kLeanFlagsAll) : live_next;
+                lean_dead[in.pc] = static_cast<uint8_t>(e.writes & ~after);
+                live_next = static_cast<uint8_t>((after & ~e.kills) | e.reads);
+                if (native_blocks.count(in.pc) != 0) live_next = armv4t::kLeanFlagsAll;
+            }
+        }
         while (pc < span.end) {
             std::size_t off = 0;
             if (!source_offset_for(pc, step, &off)) break;
@@ -753,6 +788,8 @@ std::string emit_function_body_str(
                     "       runtime_native_region_begin(&_region,%uu,0x%08Xu,%uu)) {\n"
                     "        auto& g_cpu=_region.cpu;\n",pc,unsigned(found->second.size()),pc,step==2?1:0);
                 auto native_ctx=ctx;native_ctx.native_region=true;
+                native_ctx.lean_inline=false;native_ctx.lean_dead_flags=0;
+                native_ctx.lean_store_pc_start=true;native_ctx.lean_store_pc_end=true;
                 for(const auto& instruction:found->second) {
                     out+="        {\n";
                     out+=armv4t::ArmCodegen::emit_instr(instruction,native_ctx,nullptr);
@@ -781,6 +818,17 @@ std::string emit_function_body_str(
                 bx_c_return_pcs.count(pc) != 0;
             ctx.runtime_arm_immediate = runtime_ram_placement &&
                 armv4t::ArmCodegen::supports_runtime_arm_immediate(ins);
+            if (lean) {
+                const auto dead = lean_dead.find(pc);
+                ctx.lean_dead_flags = dead == lean_dead.end() ? 0 : dead->second;
+                // R15 is only observable at boundaries, calls and control
+                // transfers: quiet register-only instructions skip it, and the
+                // next observing instruction stores its own PC first.
+                ctx.lean_store_pc_start = !(armv4t::ArmCodegen::lean_pc_quiet(ins) &&
+                    !ctx.block_leader && !ctx.slow_path_pending &&
+                    native_blocks.count(pc) == 0 && native_refs.count(pc) == 0);
+                ctx.lean_store_pc_end = pc + step >= span.end;
+            }
             std::string emitted = armv4t::ArmCodegen::emit_instr(ins, ctx, &ni
 #if defined(ARMV4T_GBA_HAS_RUN_INSTRUCTION_ACCOUNTING)
                 , instruction_counter, remaining

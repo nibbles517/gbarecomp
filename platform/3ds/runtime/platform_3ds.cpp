@@ -28,9 +28,10 @@ extern "C" {
 u32 __stacksize__ = 4 * 1024 * 1024;
 // libctru splits free app memory evenly between the heap and linear (GPU/DSP)
 // memory by default. Recompiled code leaves an Old 3DS little room; the
-// framebuffers, console and audio buffers need about 1 MiB of linear memory,
-// so keep 2 MiB there and give the rest to the heap (ROM image + runtime).
-u32 __ctru_linear_heap_size = 2 * 1024 * 1024;
+// framebuffers, console, GPU command buffer, picture texture and audio
+// buffers need about 1.6 MiB of linear memory, so keep 3 MiB there and give
+// the rest to the heap (ROM image + runtime).
+u32 __ctru_linear_heap_size = 3 * 1024 * 1024;
 }
 
 namespace gbarecomp {

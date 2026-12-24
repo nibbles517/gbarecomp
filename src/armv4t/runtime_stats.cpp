@@ -14,7 +14,9 @@ const ClockOrigin g_origin;
 }  // namespace
 
 double gba_stage_clock_per_ns() {
-#if defined(GBARECOMP_STAGE_CLOCK_TSC)
+#if defined(__3DS__)
+    return 268111856.0 / 1e9;  // SYSCLOCK_ARM11 ticks per nanosecond
+#elif defined(GBARECOMP_STAGE_CLOCK_TSC)
     const uint64_t clock = gba_stage_clock();
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - g_origin.wall).count();
