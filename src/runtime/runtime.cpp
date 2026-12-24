@@ -3270,13 +3270,21 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
         std::string dump_path;
         // Totals over every recorded frame (the ring keeps the tail).
         double sum_us[11] = {};
+#if defined(GBARECOMP_3DS_HOST)
+        double live_us[11] = {};
+        int live_frames = 0;
+#endif
         double sum_units[10] = {};
         FramePhaseRing() {
             if (GBARECOMP_DEBUG_RINGS) {
                 if (const char* p = std::getenv("GBARECOMP_FRAME_PHASE"); p && *p) dump_path = p;
             }
         }
+#if defined(GBARECOMP_3DS_HOST)
+        bool active() const { return true; }  // feeds the live 3DS readout
+#else
         bool active() const { return GBARECOMP_DEBUG_RINGS != 0; }
+#endif
         static uint64_t now_ns() {
             return static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3338,6 +3346,27 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                     s.render_us, s.present_us, s.audio_us, s.pump_us, s.pacer_us,
                     s.compile_us, s.total_us()};
                 for (int i = 0; i < 11; ++i) sum_us[i] += v[i];
+#if defined(GBARECOMP_3DS_HOST)
+                // Live per-stage readout on the 3DS bottom-screen console.
+                for (int i = 0; i < 11; ++i) live_us[i] += v[i];
+                if (++live_frames == 120) {
+                    const double n = live_frames;
+                    const auto ms = [&](int i) { return live_us[i] / n / 1000.0; };
+                    const double fps = live_us[10] ? 1e6 * n / live_us[10] : 0.0;
+                    std::printf("\x1b[5;1H"
+                        "fps %5.1f  frame %6.2f ms\x1b[K\n"
+                        "guest   %6.2f  devices %6.2f\x1b[K\n"
+                        "scanln  %6.2f  render  %6.2f\x1b[K\n"
+                        "present %6.2f  audio   %6.2f\x1b[K\n"
+                        "input   %6.2f  pacer   %6.2f\x1b[K\n"
+                        "frame %llu\x1b[K\n",
+                        fps, ms(10), ms(0), ms(1), ms(2), ms(4), ms(5), ms(6), ms(7), ms(8),
+                        static_cast<unsigned long long>(frame));
+                    std::fflush(stdout);
+                    live_frames = 0;
+                    for (auto& x : live_us) x = 0;
+                }
+#endif
                 const uint32_t u[10] = {s.ticks, s.bus, s.swi_lle, s.swi_hle, s.firmware_hle,
                     s.dma_unit, s.dma_bulk, s.interp, s.scanlines, s.device_runs};
                 for (int i = 0; i < 10; ++i) sum_units[i] += u[i];
