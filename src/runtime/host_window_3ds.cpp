@@ -1,11 +1,16 @@
 // host_window_3ds.cpp — Nintendo 3DS HostWindow backend (libctru).
 //
-// Video: the software scanline picture (RGB888, the android-legacy path) is
-// copied once, row-linear as BGR8, into a 256x256 linear buffer. The GPU's
-// display-transfer engine converts and tiles it into an RGB565 texture, and
-// citro2d draws it scaled (nearest) on the top screen, so rotation and
-// scaling cost no CPU. The default fit scales 240x160 by 1.5 to 360x240;
-// adaptive views up to 266x160 fill the full 400x240 screen.
+// Video, two paths, chosen at startup:
+//  * GPU (default): the software scanline picture (RGB888, android-legacy
+//    path) is copied once, row-linear, into a 256x256 RGBA8 linear buffer.
+//    The display-transfer engine tiles it into an RGBA8 texture and citro2d
+//    draws it scaled (nearest) on the top screen; rotation and scaling cost
+//    no CPU. The first frame prints checkpoints on the bottom screen.
+//  * CPU (hold Y while launching): nearest-neighbour scaling straight into
+//    the top framebuffer. The 3DS framebuffer is column-major and rotated:
+//    pixel (x, y) of the 400x240 screen is at ((x * 240) + (239 - y)) * 3,
+//    stored B,G,R.
+// The default fit scales 240x160 by 1.5 to 360x240.
 //
 // Audio: NDSP channel 0, stereo PCM16 at the DSP's native ~32728 Hz. Guest
 // blocks arrive at varying rates (32768/65536/262144 Hz...), so they are
@@ -42,16 +47,22 @@ constexpr int kTexW = 256, kTexH = 256;  // the native 240x160 view (widescreen 
 
 struct Backend {
     int base_w = 240, base_h = 160;
-    // Scaled placement on the top screen.
     float dst_x = 0, dst_y = 0, scale = 1.5f;
 
     // GPU presentation
+    bool use_gpu = true;
     C3D_RenderTarget* top = nullptr;
     C3D_Tex tex{};
     Tex3DS_SubTexture sub{};
     C2D_Image image{};
-    uint8_t* staging = nullptr;  // linear BGR8, kTexW x kTexH
+    uint8_t* staging = nullptr;  // linear RGBA8 (A,B,G,R bytes), kTexW x kTexH
     bool gpu_ok = false;
+    int gpu_frames = 0;
+
+    // CPU presentation
+    int cpu_x = 0, cpu_y = 0, cpu_w = 0, cpu_h = 0;
+    std::vector<uint16_t> src_x, src_y;
+    int clears_left = 2;
 
     // Audio
     bool audio_ok = false;
@@ -82,35 +93,56 @@ void layout(Backend& b) {
     b.scale = std::min(sx, sy);
     b.dst_x = (kScreenW - b.base_w * b.scale) * 0.5f;
     b.dst_y = (kScreenH - b.base_h * b.scale) * 0.5f;
-    // The staging buffer is flipped vertically by the transfer: texture row 0
-    // is the bottom, so the picture occupies the top base_h rows (t = 1 down).
+    // The transfer flips vertically: texture row 0 is the bottom, so the
+    // picture occupies the top base_h rows (t = 1 downwards).
     b.sub.width = uint16_t(b.base_w);
     b.sub.height = uint16_t(b.base_h);
     b.sub.left = 0.0f;
     b.sub.right = float(b.base_w) / kTexW;
     b.sub.top = 1.0f;
     b.sub.bottom = 1.0f - float(b.base_h) / kTexH;
+    // CPU path placement and nearest-neighbour source maps.
+    b.cpu_w = std::min(kScreenW, int(b.base_w * b.scale + 0.5f));
+    b.cpu_h = std::min(kScreenH, int(b.base_h * b.scale + 0.5f));
+    b.cpu_x = (kScreenW - b.cpu_w) / 2;
+    b.cpu_y = (kScreenH - b.cpu_h) / 2;
+    b.src_x.resize(size_t(b.cpu_w));
+    b.src_y.resize(size_t(b.cpu_h));
+    for (int x = 0; x < b.cpu_w; ++x) b.src_x[size_t(x)] = uint16_t(x * b.base_w / b.cpu_w);
+    for (int y = 0; y < b.cpu_h; ++y) b.src_y[size_t(y)] = uint16_t(y * b.base_h / b.cpu_h);
+    b.clears_left = 2;
+}
+
+// First-frame GPU checkpoints: if the GPU wedges, the last line shows where.
+void checkpoint(const Backend& b, const char* step) {
+    if (b.gpu_frames > 2) return;
+    std::printf("video[%d]: %s\n", b.gpu_frames, step);
+    gfxFlushBuffers();
 }
 
 bool video_open(Backend& b) {
+    checkpoint(b, "C3D_Init");
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return false;
-    if (!C2D_Init(16))  // one textured quad per frame { C3D_Fini(); return false; }
+    checkpoint(b, "C2D_Init");
+    if (!C2D_Init(16)) { C3D_Fini(); return false; }  // one textured quad per frame
     C2D_Prepare();
+    checkpoint(b, "target + texture");
     b.top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
-    if (!b.top || !C3D_TexInit(&b.tex, kTexW, kTexH, GPU_RGB565)) {
+    if (!b.top || !C3D_TexInit(&b.tex, kTexW, kTexH, GPU_RGBA8)) {
         C2D_Fini(); C3D_Fini();
         return false;
     }
     C3D_TexSetFilter(&b.tex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&b.tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-    b.staging = static_cast<uint8_t*>(linearAlloc(size_t(kTexW) * kTexH * 3));
+    b.staging = static_cast<uint8_t*>(linearAlloc(size_t(kTexW) * kTexH * 4));
     if (!b.staging) {
         C3D_TexDelete(&b.tex); C2D_Fini(); C3D_Fini();
         return false;
     }
-    std::memset(b.staging, 0, size_t(kTexW) * kTexH * 3);
+    std::memset(b.staging, 0, size_t(kTexW) * kTexH * 4);
     b.image.tex = &b.tex;
     b.image.subtex = &b.sub;
+    checkpoint(b, "ready");
     return true;
 }
 
@@ -206,8 +238,19 @@ bool HostWindow::open(int /*scale*/, int base_w, int base_h, const char* /*title
     // in libctru only if paired, so the entry point owns gfx init/exit.
     gfxSet3D(false);
     layout(*b);
-    b->gpu_ok = video_open(*b);
-    if (!b->gpu_ok) std::printf("video: citro3d init failed\n");
+    hidScanInput();
+    b->use_gpu = (hidKeysHeld() & KEY_Y) == 0;
+    if (b->use_gpu) {
+        b->gpu_ok = video_open(*b);
+        if (!b->gpu_ok) std::printf("video: GPU init failed, using CPU copy\n");
+    } else {
+        std::printf("video: CPU copy (Y held at launch)\n");
+    }
+    if (!b->gpu_ok) {
+        b->use_gpu = false;
+        gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
+        gfxSetDoubleBuffering(GFX_TOP, true);
+    }
     audio_open(*b);
     b->fps_tick = svcGetSystemTick();
     impl_ = b;
@@ -260,6 +303,65 @@ bool HostWindow::readback_native(const std::shared_ptr<const gba::GbaNativeDrawF
 
 void HostWindow::present(const uint8_t* rgb888) { present(rgb888, 0, 0); }
 
+namespace {
+void present_cpu(Backend& b, const uint8_t* rgb888) {
+    u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, nullptr, nullptr);
+    if (b.clears_left > 0) {
+        std::memset(fb, 0, size_t(kScreenW) * kScreenH * 3);
+        --b.clears_left;
+    }
+    const size_t src_stride = size_t(b.base_w) * 3;
+    for (int x = 0; x < b.cpu_w; ++x) {
+        const uint8_t* src_col = rgb888 + size_t(b.src_x[size_t(x)]) * 3;
+        u8* col = fb + size_t(b.cpu_x + x) * kScreenH * 3;
+        for (int y = 0; y < b.cpu_h; ++y) {
+            const uint8_t* px = src_col + size_t(b.src_y[size_t(y)]) * src_stride;
+            u8* d = col + size_t(kScreenH - 1 - (b.cpu_y + y)) * 3;
+            d[0] = px[2];
+            d[1] = px[1];
+            d[2] = px[0];
+        }
+    }
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+}
+
+void present_gpu(Backend& b, const uint8_t* rgb888) {
+    ++b.gpu_frames;
+    checkpoint(b, "copy");
+    // One linear pass into the GPU's RGBA8 byte order (A,B,G,R).
+    const int w = b.base_w, h = b.base_h;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* src = rgb888 + size_t(y) * w * 3;
+        uint8_t* dst = b.staging + size_t(y) * kTexW * 4;
+        for (int x = 0; x < w; ++x, src += 3, dst += 4) {
+            dst[0] = 0xFF;
+            dst[1] = src[2];
+            dst[2] = src[1];
+            dst[3] = src[0];
+        }
+    }
+    GSPGPU_FlushDataCache(b.staging, size_t(kTexW) * kTexH * 4);
+    checkpoint(b, "display transfer");
+    C3D_SyncDisplayTransfer(
+        reinterpret_cast<u32*>(b.staging), GX_BUFFER_DIM(kTexW, kTexH),
+        static_cast<u32*>(b.tex.data), GX_BUFFER_DIM(kTexW, kTexH),
+        GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |
+        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+        GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+    checkpoint(b, "frame begin");
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C2D_TargetClear(b.top, C2D_Color32(0, 0, 0, 255));
+    C2D_SceneBegin(b.top);
+    checkpoint(b, "draw");
+    C2D_DrawImageAt(b.image, b.dst_x, b.dst_y, 0.0f, nullptr, b.scale, b.scale);
+    checkpoint(b, "frame end");
+    C3D_FrameEnd(0);
+    checkpoint(b, "done");
+}
+}  // namespace
+
 void HostWindow::present(const uint8_t* rgb888, unsigned width, unsigned height) {
     if (!open_ || !impl_ || !rgb888) return;
     auto* b = backend(impl_);
@@ -269,32 +371,8 @@ void HostWindow::present(const uint8_t* rgb888, unsigned width, unsigned height)
         b->base_h = int(height);
         layout(*b);
     }
-    if (!b->gpu_ok) return;
-    // One linear pass: RGB -> the GPU's BGR8 byte order, rows kTexW apart.
-    const int w = b->base_w, h = b->base_h;
-    for (int y = 0; y < h; ++y) {
-        const uint8_t* src = rgb888 + size_t(y) * w * 3;
-        uint8_t* dst = b->staging + size_t(y) * kTexW * 3;
-        for (int x = 0; x < w; ++x, src += 3, dst += 3) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-        }
-    }
-    GSPGPU_FlushDataCache(b->staging, size_t(kTexW) * h * 3);
-    C3D_SyncDisplayTransfer(
-        reinterpret_cast<u32*>(b->staging), GX_BUFFER_DIM(kTexW, kTexH),
-        static_cast<u32*>(b->tex.data), GX_BUFFER_DIM(kTexW, kTexH),
-        GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |
-        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB8) |
-        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
-        GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
-
-    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-    C2D_TargetClear(b->top, C2D_Color32(0, 0, 0, 255));
-    C2D_SceneBegin(b->top);
-    C2D_DrawImageAt(b->image, b->dst_x, b->dst_y, 0.0f, nullptr, b->scale, b->scale);
-    C3D_FrameEnd(0);
+    if (b->use_gpu) present_gpu(*b, rgb888);
+    else present_cpu(*b, rgb888);
 }
 
 void HostWindow::load_input_config(const char*, bool, int, const char*, const char*) {}
